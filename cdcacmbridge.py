@@ -5,15 +5,17 @@ Das Daten-Interface ist Nr. 2 (Bulk IN 0x83 / OUT 0x02), das Control-Interface N
 Linux' cdc_acm bindet wegen der falschen Union-Deskriptoren nicht, daher libusb.
 
 Benutzung:
-  ./pm3term.py                 # interaktives Terminal (Strg+C beendet)
-  ./pm3term.py -c "hw ver"     # einen Befehl senden, Antwort ausgeben
-  ./pm3term.py --pty           # PTY anlegen, Pfad ausgeben (für ./pm3 -p /dev/pts/N)
+  ./cdcacmbridge.py                 # interaktives Terminal (Strg+C beendet)
+  ./cdcacmbridge.py -c "hw ver"     # einen Befehl senden, Antwort ausgeben
+  ./cdcacmbridge.py --pty           # PTY anlegen, Pfad ausgeben (für ./pm3 -p /dev/pts/N)
 Benötigt root oder die udev-Regel (MODE=0666).
 Recommended file in /etc/udev/rules.d/99-pm-rule with content: ATTRS{idVendor}=="2341", SUBSYSTEMS=="usb", ACTION=="add", MODE="0666", GROUP="plugdev"
 """
 
 import argparse, os, select, struct, sys, threading, time
 import usb.core, usb.util
+
+__version__ = "1.0.0"
 
 VID, PID = 0x2341, 0x0043
 CTRL_IF, DATA_IF = 1, 2
