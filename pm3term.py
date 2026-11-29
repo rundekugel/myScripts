@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Raw-USB-Terminal für PCR532 (VID 2341 / PID 0043, defekte CDC-Deskriptoren).
+
+Das Daten-Interface ist Nr. 2 (Bulk IN 0x83 / OUT 0x02), das Control-Interface Nr. 1.
+Linux' cdc_acm bindet wegen der falschen Union-Deskriptoren nicht, daher libusb.
+
+Benutzung:
+  ./pm3term.py                 # interaktives Terminal (Strg+C beendet)
+  ./pm3term.py -c "hw ver"     # einen Befehl senden, Antwort ausgeben
+  ./pm3term.py --pty           # PTY anlegen, Pfad ausgeben (für ./pm3 -p /dev/pts/N)
+Benötigt root oder die udev-Regel (MODE=0666).
+"""
+import argparse, os, select, struct, sys, threading, time
+import usb.core, usb.util
+
+VID, PID = 0x2341, 0x0043
+CTRL_IF, DATA_IF = 1, 2
+EP_IN, EP_OUT = 0x83, 0x02
+
+
+def open_dev(baud):
+    dev = usb.core.find(idVendor=VID, idProduct=PID)
+    if dev is None:
+        sys.exit("Gerät 2341:0043 nicht gefunden")
+    for i in (CTRL_IF, DATA_IF):
+        try:
+            if dev.is_kernel_driver_active(i):
+                dev.detach_kernel_driver(i)
+        except (usb.core.USBError, NotImplementedError):
+            pass
+    try:
+        dev.set_configuration()
+    except usb.core.USBError:
+        pass  # evtl. schon konfiguriert (Mass Storage hält Interface 0)
+    for i in (CTRL_IF, DATA_IF):
+        try:
+            usb.util.claim_interface(dev, i)
+        except usb.core.USBError as e:
+            print(f"warn: Interface {i} nicht belegbar: {e}", file=sys.stderr)
+    # CDC: SET_LINE_CODING + SET_CONTROL_LINE_STATE (DTR|RTS); best effort
+    try:
+        dev.ctrl_transfer(0x21, 0x20, 0, CTRL_IF, struct.pack("<IBBB", baud, 0, 0, 8))
+        dev.ctrl_transfer(0x21, 0x22, 0x03, CTRL_IF, None)
+    except usb.core.USBError as e:
+        print(f"warn: Line-Coding fehlgeschlagen ({e}) - meist unkritisch", file=sys.stderr)
+    return dev
+
+
+def reader(dev, sink, stop):
+    while not stop.is_set():
+        try:
+            data = bytes(dev.read(EP_IN, 512, timeout=200))
+            if data:
+                sink(data)
+        except usb.core.USBTimeoutError:
+            pass
+        except usb.core.USBError as e:
+            print(f"\nRead-Fehler: {e}", file=sys.stderr)
+            stop.set()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-c", "--cmd", help="einzelnen Befehl senden")
+    ap.add_argument("--hex", help="Rohbytes (hex) senden, Antwort als Hex ausgeben")
+    ap.add_argument("--pty", action="store_true", help="PTY-Bridge für proxmark3-Client")
+    ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--wait", type=float, default=2.0, help="Wartezeit für -c (s)")
+    a = ap.parse_args()
+
+    dev = open_dev(a.baud)
+    stop = threading.Event()
+
+    if a.hex is not None:
+        out = []
+        t = threading.Thread(target=reader, args=(dev, out.append, stop), daemon=True)
+        t.start()
+        dev.write(EP_OUT, bytes.fromhex(a.hex.replace(" ", "")))
+        time.sleep(a.wait)
+        stop.set(); t.join()
+        print(b"".join(out).hex(" "))
+        return
+
+    if a.cmd is not None:
+        out = []
+        t = threading.Thread(target=reader, args=(dev, out.append, stop), daemon=True)
+        t.start()
+        dev.write(EP_OUT, a.cmd.encode() + b"\n")
+        time.sleep(a.wait)
+        stop.set(); t.join()
+        sys.stdout.write(b"".join(out).decode(errors="replace"))
+        return
+
+    if a.pty:
+        master, slave = os.openpty()
+        print("PTY:", os.ttyname(slave), flush=True)
+        t = threading.Thread(target=reader, args=(dev, lambda d: os.write(master, d), stop), daemon=True)
+        t.start()
+        try:
+            while not stop.is_set():
+                if select.select([master], [], [], 0.2)[0]:
+                    data = os.read(master, 512)
+                    if data:
+                        dev.write(EP_OUT, data)
+        except KeyboardInterrupt:
+            pass
+        return
+
+    t = threading.Thread(target=reader, args=(dev, lambda d: (sys.stdout.write(d.decode(errors="replace")), sys.stdout.flush()), stop), daemon=True)
+    t.start()
+    print("Verbunden. Befehle eingeben (z. B. 'hw ver'), Strg+C zum Beenden.")
+    try:
+        for line in sys.stdin:
+            dev.write(EP_OUT, line.rstrip("\n").encode() + b"\n")
+    except KeyboardInterrupt:
+        pass
+    stop.set()
+
+
+if __name__ == "__main__":
+    main()
