@@ -8,6 +8,8 @@ Benutzung:
   ./cdcacmbridge.py                 # interaktives Terminal (Strg+C beendet)
   ./cdcacmbridge.py -c "hw ver"     # einen Befehl senden, Antwort ausgeben
   ./cdcacmbridge.py --pty           # PTY anlegen, Pfad ausgeben (für ./pm3 -p /dev/pts/N)
+  ./cdcacmbridge.py -h              # Show help
+      
 Benötigt root oder die udev-Regel (MODE=0666).
 Recommended file in /etc/udev/rules.d/99-pm-rule with content: ATTRS{idVendor}=="2341", SUBSYSTEMS=="usb", ACTION=="add", MODE="0666", GROUP="plugdev"
 """
@@ -21,6 +23,10 @@ VID, PID = 0x2341, 0x0043
 CTRL_IF, DATA_IF = 1, 2
 EP_IN, EP_OUT = 0x83, 0x02
 
+class globs:
+    params = None
+    master = None
+    slave = None
 
 def open_dev(baud):
     dev = usb.core.find(idVendor=VID, idProduct=PID)
@@ -40,7 +46,10 @@ def open_dev(baud):
         try:
             usb.util.claim_interface(dev, i)
         except usb.core.USBError as e:
+            closeF(globs.master)
+            closeF(globs.slave)
             print(f"warn: Interface {i} nicht belegbar: {e}", file=sys.stderr)
+
     # CDC: SET_LINE_CODING + SET_CONTROL_LINE_STATE (DTR|RTS); best effort
     try:
         dev.ctrl_transfer(0x21, 0x20, 0, CTRL_IF, struct.pack("<IBBB", baud, 0, 0, 8))
@@ -55,12 +64,32 @@ def reader(dev, sink, stop):
         try:
             data = bytes(dev.read(EP_IN, 512, timeout=200))
             if data:
+                if globs.params.remotecontrol:
+                    remotecontrol(globs.params, data)
                 sink(data)
         except usb.core.USBTimeoutError:
             pass
         except usb.core.USBError as e:
             print(f"\nRead-Fehler: {e}", file=sys.stderr)
             stop.set()
+
+def remotecontrol(a, data):
+    data = data.strip()
+    if a.verbose:
+        print("dev:"+str(data))
+    if b"exiT!" in data:
+        a.repeat = False
+    if b"sayhello" in data:
+        os.popen("espeak hello")
+    if b"unlock" in data:
+        os.popen("wall unlock command")
+
+def closeF(handle):
+    try:
+        os.close(handle)
+    except:
+        pass
+    return None
 
 
 def main():
@@ -71,9 +100,17 @@ def main():
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--wait", type=float, default=2.0, help="Wartezeit für -c (s)")
     ap.add_argument("-r", "--repeat", action="store_true", help="Repeat after disconnect")
+    ap.add_argument("-R", "--remotecontrol", action="store_true", help="Enable remote command execution")    
+    ap.add_argument("-X", "--exitkeyword", default="exiT!", help="Set keyword to exit while loop")
+    ap.add_argument("-v", "--verbose", action="store_true", help="Verbosity 0..9", default=0)
     a = ap.parse_args()
+    globs.params = a
+    a.exitkeyword = bytes(a.exitkeyword.strip(), "utf-8")
+
+    dev = None 
 
     while True:
+        print(os.getpid())
         try:
             dev = open_dev(a.baud)
             stop = threading.Event()
@@ -99,23 +136,31 @@ def main():
                 return
 
             if a.pty:
-                master, slave = os.openpty()
-                print("PTY:", os.ttyname(slave), flush=True)
-                t = threading.Thread(target=reader, args=(dev, lambda d: os.write(master, d), stop), daemon=True)
+                if not globs.master and (not globs.slave):
+                    # in case, one is active:
+                    closeF(globs.master)
+                    closeF(globs.slave)
+                    globs.master, globs.slave = os.openpty()
+                print("PTY:", os.ttyname(globs.slave), flush=True)
+                t = threading.Thread(target=reader, args=(dev, lambda d: os.write(globs.master, d), stop), daemon=True)
                 t.start()
                 try:
                     while not stop.is_set():
-                        if select.select([master], [], [], 0.2)[0]:
-                            data = os.read(master, 512)
+                        if select.select([globs.master], [], [], 0.2)[0]:
+                            data = os.read(globs.master, 512)
                             if data:
                                 dev.write(EP_OUT, data)
+                                if a.verbose:
+                                    print(data)
+                                if data.strip() == a.exitkeyword:
+                                    a.repeat = False
+                                    stop.set()
+                                    if a.verbose:
+                                        print("Exit loop...")
+                                if a.remotecontrol:
+                                    remotecontrol(a, data)
                 except KeyboardInterrupt:
                     a.repeat = False
-                try:
-                    os.close(master)
-                    os.close(slave)
-                except:
-                    pass
                 if a.repeat:
                     continue
                 else:
@@ -131,11 +176,18 @@ def main():
                 a.repeat = False
             stop.set()
         except Exception as e:
+            globs.master = closeF(globs.master)
+            globs.slave = closeF(globs.slave)
             print(e)
+            try:
+                dev.reset()
+            except:
+                pass
             
         time.sleep(1)
         if not a.repeat:
             break
 
+        
 if __name__ == "__main__":
     main()
